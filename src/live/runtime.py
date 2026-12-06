@@ -7,6 +7,7 @@ from PySide6.QtCore import QObject, Signal, Slot
 from ok import og
 
 from src.live.service import LiveError
+from src.diagnostics.incident import sensitive_capture
 
 
 def runtime_xbox_pad(context):
@@ -79,7 +80,8 @@ class GameRuntime:
 
     def start_observing(self):
         from src.controls.user_input_trace import GameInputTrace
-        self.input_trace = GameInputTrace(lambda: self.target()['hwnd'], self.service.event)
+        self.input_trace = GameInputTrace(lambda: self.target()['hwnd'], self.service.event,
+                                         enabled_provider=sensitive_capture.allows)
         try:
             self.input_trace.start()
         except Exception as error:
@@ -106,6 +108,9 @@ class GameRuntime:
 
     def capture(self):
         executor = og.executor
+        token = sensitive_capture.capture_token()
+        if not sensitive_capture.allows():
+            return None
         target = self.target()
         method = getattr(executor, 'method', None)
         if not target['hwnd'] or method is None:
@@ -127,6 +132,8 @@ class GameRuntime:
                 return None
             if not _accept_captured_frame(executor, image, method):
                 return None
+        if not sensitive_capture.allows(image, token):
+            return None
         now = time.time()
         from src.diagnostics.recorder import recorder
         recorder.observe(image, captured_at=now)
@@ -308,10 +315,23 @@ class GameRuntime:
                     raise LiveError('该动作需要手柄后台模式')
                 if pad:
                     backend.activate(self.control_target['hwnd'])
+                    for index, part in enumerate(key if isinstance(key,list) else [key]):
+                        if index:
+                            cancel.wait(pad.combo_press_time)
+                        pad.press(part)
             else:
                 key = c.get('key')
         if op == 'action' and pad:
-            return self._input_pad(pad, key, duration, cancel)
+            try:
+                deadline = time.monotonic()+duration
+                while not cancel.wait(min(.025, max(0, deadline-time.monotonic()))):
+                    if time.monotonic() >= deadline or not self.control_target_valid():
+                        break
+                return not cancel.is_set() and self.control_target_valid()
+            finally:
+                with self.lock:
+                    for part in reversed(key if isinstance(key,list) else [key]):
+                        pad.release(part)
         if cancel.is_set() or not self.control_target_valid():
             return False
         if op in ('key', 'action'):
@@ -322,33 +342,6 @@ class GameRuntime:
             return backend.drag(Point(c['x'], c['y']), Point(c['end_x'], c['end_y']), duration)
         if op == 'scroll':
             return backend.scroll(int(c['amount']), Point(c['x'], c['y']))
-
-    def _input_pad(self, pad, key, duration, cancel):
-        pressed = []
-        try:
-            for part in key if isinstance(key, list) else (key,):
-                if pressed and cancel.wait(pad.combo_press_time):
-                    return False
-                with self.lock:
-                    if cancel.is_set() or not self.control_target_valid():
-                        return False
-                    # Include a partially successful press in cleanup if update raises.
-                    pressed.append(part)
-                    pad.press(part)
-            deadline = time.monotonic()+duration
-            while not cancel.wait(min(.025, max(0, deadline-time.monotonic()))):
-                if time.monotonic() >= deadline or not self.control_target_valid():
-                    break
-            return not cancel.is_set() and self.control_target_valid()
-        finally:
-            with self.lock:
-                if self.pad is pad:
-                    try:
-                        for part in reversed(pressed):
-                            pad.release(part)
-                    except Exception:
-                        pad.reset()
-                        raise
 
     def analyze(self, image, command, source_size):
         from src.runtime.frame_geometry import normalize_bgr

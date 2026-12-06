@@ -25,6 +25,8 @@ import cv2
 
 from onedragon.base.operation import dry_run
 from src.runtime.frame_geometry import bgra_view
+from src.diagnostics.incident import sensitive_capture
+from src.diagnostics.error_report import sanitize_config
 
 
 def pad_combo(action, buttons):
@@ -49,8 +51,7 @@ COMMANDS = ('acquire', 'release', 'heartbeat', 'analyze', 'click', 'drag', 'scro
 
 
 def number(value, minimum, maximum, label):
-    if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or isinstance(value, float) and not math.isfinite(value)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise LiveError(f'{label}必须是有限数字')
     if not minimum <= value <= maximum:
         raise LiveError(f'{label}范围为{minimum}～{maximum}')
@@ -86,7 +87,6 @@ class LiveDebugService:
         self.owned = False
         self.lease_until = 0
         self.generation = 0
-        self._releases_in_progress = 0
         self.started = False
         self.server = None
         self.token = secrets.token_urlsafe(32)
@@ -144,10 +144,13 @@ class LiveDebugService:
         self.started = False
 
     def event(self, kind, **details):
+        if not sensitive_capture.allows() and kind in (
+                'user_input', 'observed_injected_input', 'input_call', 'window_input'):
+            return
         with self.lock:
             self.sequence += 1
             # Recognition events may include numpy scalars or engine objects.
-            safe = json.loads(json.dumps(details, default=str, ensure_ascii=False))
+            safe = sanitize_config(details)
             self.events.append({'seq': self.sequence, 'time': time.time(), 'kind': kind, **safe})
 
     def event_list(self, after=0):
@@ -156,7 +159,8 @@ class LiveDebugService:
                     'latest_seq': self.sequence, 'oldest_seq': self.events[0]['seq'] if self.events else 0}
 
     def publish(self, frame, hwnd, captured_at=None, geometry=None):
-        if frame is None or not hwnd or frame.size == 0:
+        token = sensitive_capture.capture_token()
+        if frame is None or not sensitive_capture.allows(frame) or not hwnd or frame.size == 0:
             return
         captured_at = time.time() if captured_at is None else captured_at
         hwnd = int(hwnd)
@@ -170,7 +174,7 @@ class LiveDebugService:
             display = cv2.cvtColor(display, cv2.COLOR_BGRA2BGR)
         with self.lock:
             # Another publisher may have appended while this frame was resized.
-            if not self._accepts_frame(hwnd, captured_at):
+            if not sensitive_capture.allows(frame, token) or not self._accepts_frame(hwnd, captured_at):
                 return
             self.frame_sequence += 1
             self.frames.append({'id': self.frame_sequence, 'hwnd': hwnd,
@@ -219,6 +223,8 @@ class LiveDebugService:
 
     def screenshot(self, frame_id=None, preview=False, jpeg=False):
         item = self.frame(frame_id)
+        if not sensitive_capture.allows(item['image']):
+            raise LiveError('截图暂不可用')
         if item['hwnd'] != self.adapter.target()['hwnd']:
             raise LiveError('窗口已改变，请等待新截图')
         key = (item['id'], preview, jpeg)
@@ -266,45 +272,27 @@ class LiveDebugService:
                 with self.lock:
                     self.capture_error = str(error)
             with self.lock:
-                owned, generation = self.owned, self.generation
-            if owned:
-                target_valid = self.adapter.control_target_valid()
-                with self.lock:
-                    revoke = (self.owned and self.generation == generation
-                              and (not target_valid or time.monotonic() > self.lease_until))
-                    if revoke:
-                        was_owned = self._revoke_control_locked()
-                if revoke:
-                    self._finish_release('连接超时或窗口改变', was_owned)
+                expired = self.owned and time.monotonic() > self.lease_until
+            if expired or (self.owned and not self.adapter.control_target_valid()):
+                self.release('连接超时或窗口改变')
             self.stop_event.wait(self.interval)
 
-    def _revoke_control_locked(self):
-        # Invalidate queued and in-flight work before releasing the adapter without this lock.
-        self.generation += 1
-        self.command_cancel.set()
-        was_owned = self.owned
-        self.owned = False
-        self.lease_until = 0
-        self._releases_in_progress += 1
-        return was_owned
-
-    def _finish_release(self, reason, was_owned):
+    def release(self, reason='释放控制'):
+        # Always invalidate queued operations, even when acquire is in progress.
+        with self.lock:
+            self.generation += 1
+            self.command_cancel.set()
+            was_owned = self.owned
+            self.owned = False
+            self.lease_until = 0
         try:
             self.adapter.release()
         except Exception as error:
             self.event('release_error', error=str(error))
             logging.getLogger('ok').error('实时调试释放输入失败：%s', error)
-        finally:
-            with self.lock:
-                self._releases_in_progress -= 1
         if was_owned:
             self.event('control_released', reason=reason)
             logging.getLogger('ok').info('实时调试已释放控制：%s', reason)
-
-    def release(self, reason='释放控制'):
-        with self.lock:
-            was_owned = self._revoke_control_locked()
-        self._finish_release(reason, was_owned)
 
     def submit(self, command):
         if not isinstance(command, dict) or not isinstance(command.get('op'), str):
@@ -325,7 +313,7 @@ class LiveDebugService:
                    'submitted_at': time.time(), 'generation': self.generation}
             self.jobs[key] = job
             try:
-                self.commands.put_nowait(job)
+                self.commands.put_nowait(key)
             except queue.Full:
                 self.jobs.pop(key)
                 raise LiveError('操作队列已满')
@@ -342,27 +330,23 @@ class LiveDebugService:
         with self.lock:
             if key not in self.jobs:
                 raise LiveError('未找到指令')
-            return self._public_job(self.jobs[key])
-
-    @staticmethod
-    def _public_job(job):
-        return {k: v for k, v in job.items() if k not in ('command', 'generation')}
+            return {k: v for k, v in self.jobs[key].items() if k not in ('command', 'generation')}
 
     def cancel(self, key):
+        should_release = False
         with self.lock:
             job = self.jobs.get(key)
             if job is None:
                 raise LiveError('未找到指令')
             if job['state'] == 'queued':
                 job['state'] = 'cancelled'
-            running = job['state'] == 'running'
-            if running:
-                was_owned = self._revoke_control_locked()
-            snapshot = self._public_job(job)
-        if running:
-            # Adapter and log handlers may need to enter the service from another thread.
-            self._finish_release('取消正在执行的指令', was_owned)
-        return snapshot
+            elif job['state'] == 'running':
+                should_release = True
+        if should_release:
+            # Release outside self.lock: release() logs to 'ok', whose LiveLog
+            # handler acquires LiveLog.lock -> self.lock (AB-BA deadlock if inverted).
+            self.release('取消正在执行的指令')
+        return self.job(key)
 
     def _validate(self, c):
         op = c['op']
@@ -425,22 +409,16 @@ class LiveDebugService:
             self.release()
             return {'released': True}
         if op == 'acquire':
-            with self.lock:
-                if (self.generation != generation or self.stop_event.is_set()
-                        or self._releases_in_progress):
-                    raise LiveError('接管已取消或正在释放，请重试')
-                if self.owned:
-                    raise LiveError('已经接管，请先释放后再切换方式')
-                self.command_cancel.clear()
+            if self.owned:
+                raise LiveError('已经接管，请先释放后再切换方式')
+            self.command_cancel.clear()
             result = self.adapter.acquire(c.get('mode', 'gamepad'))
             with self.lock:
-                valid = self.generation == generation and not self.stop_event.is_set()
-                if valid:
-                    self.owned = True
-                    self.lease_until = time.monotonic()+LEASE_SECONDS
-            if not valid:
-                self.adapter.release()
-                raise LiveError('接管已取消')
+                if self.generation != generation or self.stop_event.is_set():
+                    self.adapter.release()
+                    raise LiveError('接管已取消')
+                self.owned = True
+                self.lease_until = time.monotonic()+LEASE_SECONDS
             logging.getLogger('ok').info('实时调试接管控制，已停止自动任务；方式：%s', c.get('mode', 'gamepad'))
             return result
         if op == 'heartbeat':
@@ -465,8 +443,6 @@ class LiveDebugService:
             return self.adapter.task(c['task'], op[5:])
         self._fresh_frame(c)
         with self.lock:
-            if self.generation != generation or not self.owned:
-                raise LiveError('操作已取消')
             self.lease_until = time.monotonic()+LEASE_SECONDS
         result = self.adapter.input(c, self.command_cancel)
         return {'delivered': result is not False, 'game_accepted': '需查看后续画面确认',
@@ -475,10 +451,11 @@ class LiveDebugService:
     def _worker(self):
         while not self.stop_event.is_set():
             try:
-                job = self.commands.get(timeout=.1)
+                key = self.commands.get(timeout=.1)
             except queue.Empty:
                 continue
             with self.lock:
+                job = self.jobs[key]
                 if job['state'] == 'cancelled':
                     continue
                 if time.time()-job['submitted_at'] > 5 or job['generation'] != self.generation:
@@ -492,7 +469,7 @@ class LiveDebugService:
             except Exception as error:
                 with self.lock:
                     job.update(state='error', error=str(error), finished_at=time.time())
-            self.event('command_result', job=self._public_job(job), op=job['command']['op'])
+            self.event('command_result', job=self.job(key), op=job['command']['op'])
             if job['command']['op'] != 'heartbeat':
                 logging.getLogger('ok').info('实时调试指令：%s → %s%s', job['command']['op'],
                     job['state'], '：'+job.get('error', '') if job['state'] == 'error' else '')

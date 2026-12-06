@@ -13,7 +13,7 @@ from onedragon.base.controller.input_guard import execution_input_guard
 from onedragon.utils import thread_utils
 from onedragon.utils.log_utils import log
 
-# 调度线程会等待按键完成，不能与按键共享有界线程池。
+# _run 与 _execute_op 必须使用独立线程池，避免父任务在 _run 中同步等待子任务时占满同一池造成自饿死死锁。
 _od_op_runner_executor = ThreadPoolExecutor(thread_name_prefix='_od_op_runner_executor', max_workers=4)
 _od_op_task_executor = ThreadPoolExecutor(thread_name_prefix='_od_op_task_executor', max_workers=4)
 
@@ -53,47 +53,54 @@ class OperationExecutor:
         执行
         :return: 是否完成所有指令了
         """
-        if not self.op_list:
+        try:
+            if not self.op_list:
+                with self._op_lock:
+                    if self.running:
+                        self.running = False
+                        return True
+                return False
+
+            for idx in range(len(self.op_list)):
+                with self._op_lock:
+                    if not self.running:
+                        # 被stop中断了 不继续后续的操作
+                        break
+                    if self.input_guard is not None and not self.input_guard():
+                        self.running = False
+                        return True
+                    self._current_op = self.op_list[idx]
+                    if self._current_op.async_op:
+                        self._async_ops.append(self._current_op)
+                    future: Future = _od_op_task_executor.submit(self._execute_op, self._current_op)
+                    future.add_done_callback(thread_utils.handle_future_result)
+
+                # 使用短超时循环等待，以便能响应 stop()
+                while not future.done():
+                    if not self.running:
+                        break
+                    try:
+                        future.result(timeout=0.05)
+                    except TimeoutError:
+                        continue
+                    except Exception:
+                        log.error('指令执行出错', exc_info=True)
+                        break
+
+                with self._op_lock:
+                    if not self.running:
+                        # 被stop中断了 那么应该认为这个op没有执行完 不进行后续判断
+                        break
+                    self._current_op = None
+                    if self.running and idx == len(self.op_list) - 1:
+                        self.running = False
+                        return True
+
+            return False
+        finally:
             with self._op_lock:
-                completed = self.running
                 self.running = False
-                return completed
-        for idx in range(len(self.op_list)):
-            with self._op_lock:
-                if not self.running:
-                    # 被stop中断了 不继续后续的操作
-                    break
-                if self.input_guard is not None and not self.input_guard():
-                    self.running = False
-                    return True
-                self._current_op = self.op_list[idx]
-                if self._current_op.async_op:
-                    self._async_ops.append(self._current_op)
-                future: Future = _od_op_task_executor.submit(self._execute_op, self._current_op)
-                future.add_done_callback(thread_utils.handle_future_result)
-
-            # 使用短超时循环等待，以便能响应 stop()
-            while not future.done():
-                if not self.running:
-                    break
-                try:
-                    future.result(timeout=0.05)
-                except TimeoutError:
-                    continue
-                except Exception:
-                    log.error('指令执行出错', exc_info=True)
-                    break
-
-            with self._op_lock:
-                if not self.running:
-                    # 被stop中断了 那么应该认为这个op没有执行完 不进行后续判断
-                    break
                 self._current_op = None
-                if self.running and idx == len(self.op_list) - 1:
-                    self.running = False
-                    return True
-
-        return False
 
     def _execute_op(self, op):
         token = execution_input_guard.set(self.input_guard)
