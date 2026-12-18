@@ -60,7 +60,7 @@ DIFFICULTIES: tuple[str, ...] = (DIFFICULTY_NORMAL, DIFFICULTY_HARD, DIFFICULTY_
 DEFAULT_DIFFICULTY: str = DIFFICULTY_HAZARD
 
 # 各难度推荐装备价值：常规 12000，困难 72100，高危 258000。雅努斯幻境与城郊幻境共用；
-# 城郊高危取自录屏的备战页，城郊困难、常规按与雅努斯相同处理，尚未实机核对。
+# 两图三个难度的选图页均已实机核对，城郊常规备战页也显示 12000。
 DIFFICULTY_RECOMMENDED_VALUES: dict[str, str] = {
     DIFFICULTY_NORMAL: '12000',
     DIFFICULTY_HARD: '72100',
@@ -89,16 +89,16 @@ DEFAULT_CLEAN_FILTER_GROUPS: tuple[tuple[str, ...], ...] = tuple(
 
 # 运行模式：跑刀零携带进雅努斯幻境；开房卡带 1 张门禁卡进城郊幻境高危，只搜一个房间；
 # 撤离模式穿预设组合入场，走到撤离点长按锚点撤离（消耗武备耐久）；
-# 战斗模式同样穿预设组合入场，遇敌交权给宿主自动战斗，清场后续走，路线走完撤离。
+# 战斗模式穿预设或常规助战物资入场，遇敌交权给宿主自动战斗，清场后续走，路线走完撤离。
 MODE_RUN: str = 'run'
+MODE_RED: str = 'red'
 MODE_KEYCARD: str = 'keycard'
 MODE_RECORD: str = 'record'
 MODE_EXTRACT: str = 'extract'
 MODE_COMBAT: str = 'combat'
-MODES: tuple[str, ...] = (MODE_RUN, MODE_KEYCARD, MODE_RECORD, MODE_EXTRACT, MODE_COMBAT)
+MODES: tuple[str, ...] = (MODE_RUN, MODE_RED, MODE_KEYCARD, MODE_RECORD, MODE_EXTRACT, MODE_COMBAT)
 DEFAULT_MODE: str = MODE_RUN
-#: 穿预设组合入场、路线走完去撤离点长按锚点撤离的模式：撤离与战斗。
-#: 入场跳过零携带核对改为预设选择、享受撤离时间预算、收尾走锚点撤离的模式集合。
+#: 支持选择预设、使用撤离时间预算且必须走锚点的模式。撤离允许不带预设。
 LOADOUT_MODES: tuple[str, ...] = (MODE_EXTRACT, MODE_COMBAT)
 
 MAP_JANUS: str = '雅努斯幻境'
@@ -109,12 +109,13 @@ KEYCARD_DIFFICULTY: str = DIFFICULTY_HAZARD
 #: 每种模式的默认地图：配置缺 ``map`` 时用。跑刀两张图都能选；开房卡的地图跟着房间走，
 #: 只能选登记了房间的地图，由启动检查和设置页对照房间清单确认。
 MODE_DEFAULT_MAPS: dict[str, str] = {
-    MODE_RUN: MAP_JANUS, MODE_KEYCARD: MAP_OUTSKIRTS, MODE_RECORD: MAP_JANUS,
+    MODE_RUN: MAP_JANUS, MODE_RED: MAP_JANUS, MODE_KEYCARD: MAP_OUTSKIRTS, MODE_RECORD: MAP_JANUS,
     MODE_EXTRACT: MAP_JANUS, MODE_COMBAT: MAP_JANUS,
 }
 #: 每种模式当前可选的难度。
 MODE_DIFFICULTIES: dict[str, tuple[str, ...]] = {
-    MODE_RUN: DIFFICULTIES, MODE_KEYCARD: (KEYCARD_DIFFICULTY,), MODE_RECORD: DIFFICULTIES,
+    MODE_RUN: DIFFICULTIES, MODE_RED: DIFFICULTIES, MODE_KEYCARD: (KEYCARD_DIFFICULTY,),
+    MODE_RECORD: DIFFICULTIES,
     # 撤离/战斗不上高危：失败全损且消耗武备耐久（方案第 3 节）。
     MODE_EXTRACT: (DIFFICULTY_NORMAL, DIFFICULTY_HARD),
     MODE_COMBAT: (DIFFICULTY_NORMAL, DIFFICULTY_HARD),
@@ -143,9 +144,6 @@ EXTRACTION_CLOSES_AT: dict[str, int] = {
 #: 撤离安全余量（秒）：到达撤离点、长按激活（倒计时约 3 秒）都要时间，
 #: 加上定位漂移与战斗耽搁的缓冲。预算线 = 关闭时间 + 余量。
 EXTRACTION_MARGIN_SECONDS: int = 120
-#: 撤离锚点长按的最短时长（秒）：进度环时长没有实测帧，录像只见到提示出现时
-#: 环已填充约 30%（1 fps 抽样）；机械保险箱的 5 秒已实证偏长，这里取保守的 4 秒，
-#: 倒计时标题出现即提前松手，不依赖按满。
-#: TODO(unverified): 撤离锚点长按时长与进度环行为没有实机帧核对，
-#: 见 docs/bagel-handoff.md 已知问题「extract 缺的四类帧」。
+#: 单次长按上限。录像 B 的两处锚点进度环在倒计时出现时消失，识别到倒计时即松开。
+#: 手柄实际按压时长尚未在本账号核实。
 EXTRACT_HOLD_SECONDS: float = 4.0

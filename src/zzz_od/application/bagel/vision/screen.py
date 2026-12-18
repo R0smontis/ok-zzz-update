@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 from onedragon.base.geometry.rectangle import Rect
-from onedragon.base.matcher.ocr import ocr_utils
 from onedragon.base.screen import screen_utils
 from onedragon.utils import cv2_utils, str_utils
 
@@ -75,7 +74,22 @@ def read_coin_value(ctx: ZContext, screen: MatLike, screen_name: str, area_name:
     if masked is None:
         return ''
     matches = ctx.ocr_service.get_ocr_result_list(masked, color_range=area.color_range)
-    return ''.join(match.data for match in sorted(matches, key=lambda match: (match.y, match.x)))
+    value = ''.join(match.data for match in sorted(matches, key=lambda match: (match.y, match.x)))
+    if area_name != '投资金额' or value not in ('', '0'):
+        return value
+    # 录像 A 5.0 秒的单个 0 在宽额框中漏检。按金币右侧全部亮字取界，
+    # 防止把带单位或被截断的金额局部放大成一个 0。
+    mask = cv2.inRange(masked, (100, 100, 100), (255, 255, 255))
+    x, y, w, h = cv2.boundingRect(mask)
+    if not (18 <= h <= 36 and 0.55 * h <= w <= 0.9 * h
+            and x >= 3 and x + w + 3 <= masked.shape[1] and y > 0 and y + h < masked.shape[0]):
+        return ''
+    contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if len(contours) != 2 or hierarchy[0, 0, 2] != 1:
+        return ''
+    zoom = cv2.resize(masked[:, x - 3:x + w + 3], None, fx=2, fy=2)
+    digits = ctx.ocr_service.get_ocr_result_list(zoom, threshold=0.9)
+    return '0' if len(digits) == 1 and digits[0].data == '0' else ''
 
 
 def warehouse_sale_state(ctx: ZContext, screen: MatLike) -> str | None:
@@ -108,7 +122,10 @@ def empty_capacity(text: str) -> bool:
 
 def parse_capacity_pair(text: str) -> tuple[int, int] | None:
     """从“全部(235/280)”一类文字读取占用与容量；识别不清返回 None。"""
-    match = re.search(r'(\d+)\s*/\s*(\d+)', text.replace(' ', ''))
+    # 仓库识别框兼容两种版面，遮挡时可能同时读到其他数字，不能取第一组。
+    if text.count('/') != 1:
+        return None
+    match = re.search(r'(?<![\d.\-])([0-9]+)/([1-9][0-9]*)(?![\d.])', text.replace(' ', ''))
     if match is None:
         return None
     used = int(match.group(1))
@@ -146,6 +163,26 @@ def complete_containers(values: dict[str, str]) -> bool:
     return True
 
 
+def _join_entry_warning_line(items) -> str:
+    """拼接同一行提示；相邻 OCR 框重叠时只保留一次边界文字。"""
+    result = ''
+    previous = None
+    for match in sorted(items, key=lambda item: item.center.x):
+        chunk = str(match.data)
+        if (result and previous is not None and chunk
+                and all(isinstance(getattr(item, name, None), (int, float))
+                        for item, name in ((previous, 'x'), (previous, 'w'), (match, 'x'), (match, 'w')))
+                and match.x < previous.x + previous.w):
+            # 长句切块时相邻框会重叠 1–2 个字，两边都识别成同一个字。
+            for overlap in range(min(len(result), len(chunk), 4), 0, -1):
+                if result.endswith(chunk[:overlap]):
+                    chunk = chunk[overlap:]
+                    break
+        result += chunk
+        previous = match
+    return result
+
+
 def read_entry_warning_text(ctx: ZContext, screen: MatLike) -> str:
     """按行读取入场提示，避免同一行识别框的高度偏差颠倒文字顺序。"""
     area = ctx.screen_loader.get_area('贝果-入场确认', '提示')
@@ -154,10 +191,17 @@ def read_entry_warning_text(ctx: ZContext, screen: MatLike) -> str:
     matches = ctx.ocr_service.get_ocr_result_list(
         screen, rect=area.pc_rect, crop_first=True, color_range=area.color_range,
     )
-    # 先按行的中心高度排列，再复用合行规则从左到右拼接；不丢弃任何提示文字。
-    ordered = sorted(matches, key=lambda match: (match.center.y, match.x))
-    ocr_map = ctx.ocr_service.convert_list_to_map(ordered)
-    return ocr_utils.merge_ocr_result_to_single_line(ocr_map, join_space=False)
+    # 按中心高度分行，再从左到右拼接；相邻长句识别框重叠的文字只保留一次。
+    ordered = sorted(matches, key=lambda match: (match.center.y, match.center.x))
+    lines = []
+    for match in ordered:
+        for line in lines:
+            if any(abs(item.center.y - match.center.y) <= 5 for item in line):
+                line.append(match)
+                break
+        else:
+            lines.append([match])
+    return ''.join(_join_entry_warning_line(line) for line in lines)
 
 
 #: 已知入场提示的识别片段；一条提示的全部片段都命中才算识别成功。
@@ -166,6 +210,7 @@ _ENTRY_WARNING_FRAGMENTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ('零装备价值', ('当前装备价值为0', '未达到推荐价值')),
     ('未装备武备', ('未装备武备',)),
     ('未穿戴队伍装备', ('未穿戴队伍装备',)),
+    ('未装备抗蚀器', ('未装备抗蚀器',)),
 )
 
 

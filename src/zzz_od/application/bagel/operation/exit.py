@@ -25,9 +25,10 @@ class BagelExit(BagelOperation):
     MENU_ESC_LIMIT: int = 3
     """打开暂停菜单最多按几次 ESC。"""
 
-    def __init__(self, ctx: ZContext) -> None:
-        """创建有界退出流程，不自动出售或返回研究站。"""
+    def __init__(self, ctx: ZContext, *, settlement_only: bool = False) -> None:
+        """已结算的局只允许继续结算，不能因下一帧识别波动改走暂停退出。"""
         super().__init__(ctx, op_name='贝果-退出到仓库', timeout_seconds=120)
+        self.settlement_only = settlement_only
         self.panel_close_tries: int = 0
         """局内面板连关失败了几次，用来轮换「点搜查返回」和「按 ESC」。"""
         self.menu_esc_presses: int = 0
@@ -72,10 +73,14 @@ class BagelExit(BagelOperation):
     @operation_node(name='打开贝果暂停菜单', is_start_node=True, timeout_seconds=15)
     def open_menu(self) -> OperationRoundResult:
         """由调用方确认贝果流程；普通攻击按钮出现后打开菜单，再核对专用退出提示。"""
-        if self._has('标题', '贝果-拟态单质提示'):
-            return self.round_success('已到拟态单质提示')
+        if self._has_settlement_notice():
+            return self.round_success('已到结算提示')
         if self._at_settle_warehouse():
             return self.round_success('已到结算仓库')
+        if self.settlement_only:
+            if self.is_bagel_result():
+                return self.round_success('已到贝果结算')
+            return self.round_retry('等待重新核对贝果结算，未操作', wait=0.5)
         if pad_driven(self.ctx):
             from src.navigation.bagel import exit_prompt_visible, pause_visible
             if exit_prompt_visible(self, self.last_screenshot):
@@ -169,7 +174,7 @@ class BagelExit(BagelOperation):
         """撤离和失败结算都点到「继续」消失，再交给下一节点等仓库。"""
         if pad_driven(self.ctx):
             from src.navigation.bagel import continue_result
-            if self._at_settle_warehouse() or self._has('标题', '贝果-拟态单质提示'):
+            if self._at_settle_warehouse() or self._has_settlement_notice():
                 return self.round_success('已继续结算')
             # 不再按「已按过一次」空等：结算页入场动画会吃掉第一次点按，
             # continue_result 自己按间隔补按并在页面消失后停止点按。
@@ -186,7 +191,7 @@ class BagelExit(BagelOperation):
 
     @node_from(from_name='等待贝果结算')
     @node_from(from_name='打开贝果暂停菜单', status='已到结算仓库')
-    @node_from(from_name='打开贝果暂停菜单', status='已到拟态单质提示')
+    @node_from(from_name='打开贝果暂停菜单', status='已到结算提示')
     @operation_node(name='等待结算仓库', screenshot_before_round=False)
     def wait_warehouse(self) -> OperationRoundResult:
         """持续处理延迟提示；仓库确认后由调用者核对物资，不提前入仓。"""

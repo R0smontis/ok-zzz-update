@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 from onedragon.base.controller.drag_timing import DragTiming
@@ -17,16 +18,17 @@ from onedragon.utils.log_utils import log
 from src.controls import gamepad
 
 
+from ..defs import pad_driven
 from ..stats import (
     QUALITY_RED,
     BagelSafeLedger,
+    format_value,
 )
 from ..vision.item_vision import (
     ACTION_FILL,
     ACTION_STACK,
     ACTION_SWAP,
     ITEM_TYPE_CURRENCY,
-    ITEM_TYPE_OTHER,
     BagelSlotMark,
     choose_store_action,
     find_stack_target,
@@ -35,14 +37,18 @@ from ..vision.item_vision import (
     inspect_occupied,
     stack_icon_unchanged,
 )
-from ..vision.pad_transfer import pad_store_to_safe
+from ..vision.item_value import read_container_value, read_item_name, read_item_worth
+from ..status import publish_status, safe_progress
+from ..red_collection import normalize_item_name
+from ..vision.pad_transfer import pad_store_to_safe, scan_grid_item_values
 from ..vision.quantity import read_quantity
-from ..vision.search_panel import SearchPanelGuard
+from ..vision.search_panel import SearchPanelGuard, fresh_search_frame
 from ..vision.search_progress import BagelSearchProgress
 from ..vision.slots import (
     SAFE_SLOT_CENTERS,
     SLOT_ITEM,
     inspect_safe_slots,
+    locate_result_centers,
     result_slot_states,
     slot_occupied,
     slot_state,
@@ -116,19 +122,39 @@ class BagelStoreSafe(BagelOperation):
     def __init__(
         self, ctx: ZContext, blueprint_priority: bool = True,
         ledger: BagelSafeLedger | None = None,
+        collect_quality: str | None = None,
+        min_profit: int = 0,
+        target_profit: int = 0,
+        earned_profit: int = 0,
+        missing_targets: Iterable[str] | None = None,
     ) -> None:
-        """按传入的优先级收集当前容器，不关闭面板，也不补做交互。
+        """按传入的优先级和品质过滤收集当前容器，不关闭面板，也不补做交互。
 
         Args:
             ctx: 运行上下文。
             blueprint_priority: 蓝图是否优先入箱。
-            ledger: 本局安全箱物品账本；给定时顺带记录带出的物品，只用于统计日志。
+            ledger: 本局安全箱物品账本；记录核实价值并供退出前最低收益守卫核对。
+            collect_quality: 只允许该品质入箱（红品收集模式为 Z）；None 不限品质。
+            min_profit: 最低收益目标，仅用于状态栏实时显示进度。
+            missing_targets: 红品收集中尚未拥有、应高于价值优先的红色物品名。
         """
         super().__init__(ctx, op_name='贝果-装入安全箱', timeout_seconds=self.TOTAL_TIMEOUT_SECONDS)
         self.blueprint_priority: bool = blueprint_priority
         self.ledger: BagelSafeLedger | None = ledger
+        self.collect_quality: str | None = collect_quality
+        self.min_profit: int = max(0, int(min_profit or 0))
+        self.target_profit: int = max(0, int(target_profit or 0))
+        self.earned_profit: int = max(0, int(earned_profit or 0))
+        self.missing_targets: frozenset[str] = frozenset(
+            normalize_item_name(name) for name in (missing_targets or ()) if normalize_item_name(name)
+        )
+        self._filtered_count: int = 0
+        self._navigation_epoch = 0
+        self._panel_epoch = 0
+        self._input_mode: bool | None = None
         self.moved: int = 0
         self.acted: bool = False
+        self._ledger_pending = False
         self._pending_before: MatLike | None = None
         self._pending_source: Point | None = None
         self._pending_source_index: int | None = None
@@ -149,6 +175,14 @@ class BagelStoreSafe(BagelOperation):
         self._logged_progress: str | None = None
         self._result_centers: tuple[Point, ...] = ()
         self._logged_items: dict[str, tuple[tuple[int, str, str], ...]] = {}
+        self._value_cache: dict[int, tuple[str, str, int | None]] = {}
+        self._name_cache: dict[int, tuple[str, str, str | None]] = {}
+        self._value_attempts: dict[tuple[int, str, str], int] = {}
+        self._pending_item_value: int | None = None
+        self._pending_item_name: str | None = None
+        self._pending_mark: BagelSlotMark | None = None
+        self._pending_container_before: int | None = None
+        self._filtered_count = 0
         self._panel_guard: SearchPanelGuard = SearchPanelGuard()
         self._panel_wait_since: float | None = None
         """连续等不到稳定画面的起点（operation_usage_time）；None 表示没有在等。"""
@@ -172,6 +206,12 @@ class BagelStoreSafe(BagelOperation):
         elif self._first_pause_start_time is not None:
             # 框架每次 _on_pause 都重写起点；恢复首次起点，供 _on_resume 完整扣除。
             self.pause_start_time = self._first_pause_start_time
+        self._navigation_epoch += 1
+        self._panel_guard.reset(self.last_screenshot_time)
+        self._finish_snapshot = None
+        self._finish_frame_time = None
+        self._interrupt_rounds = 0
+        self._panel_wait_since = None
         super().handle_pause()
 
     def handle_resume(self) -> None:
@@ -185,13 +225,11 @@ class BagelStoreSafe(BagelOperation):
         super().handle_init()
         self._paused_usage_time = None
         self._first_pause_start_time = None
+        self._input_mode = pad_driven(self.ctx)
+        self._panel_epoch = self._navigation_epoch
         self.moved = 0
         self.acted = False
-        self._pending_before = None
-        self._pending_source = None
-        self._pending_source_index = None
-        self._pending_destination = None
-        self._pending_kind = None
+        self._clear_pending()
         self._swap_seen = set()
         self._stack_blocked = set()
         self._unstorable = set()
@@ -206,7 +244,15 @@ class BagelStoreSafe(BagelOperation):
         self._logged_progress = None
         self._result_centers = ()
         self._logged_items.clear()
-        self._panel_guard.reset()
+        self._value_cache = {}
+        self._name_cache = {}
+        self._value_attempts = {}
+        self._pending_item_value = None
+        self._pending_item_name = None
+        self._pending_mark = None
+        self._pending_container_before = None
+        self._filtered_count = 0
+        self._panel_guard = SearchPanelGuard()
         self._panel_wait_since = None
         self._interrupt_rounds = 0
         self._safe_unknown_rounds = 0
@@ -219,6 +265,17 @@ class BagelStoreSafe(BagelOperation):
         等面板铺开的时间会被一直记着，拖完一件后再等一会就累积越过上限，
         在画面完全正常的情况下误报「搜查面板状态持续不明」。
         """
+        if self._input_mode is None:
+            self._input_mode = pad_driven(self.ctx)
+        elif self._input_mode != pad_driven(self.ctx):
+            self._clear_pending()
+            return self.round_fail('搜查期间操作方式变化，停止搬运')
+        if not self._panel_guard.is_new(self.last_screenshot_time):
+            return self._check_collection_deadline() or self._wait_for_panel()
+        if self.last_screenshot is None or self.last_screenshot.shape != (1080, 1920, 3):
+            self._panel_guard.reset(self.last_screenshot_time)
+            return self._check_collection_deadline() or self._wait_for_panel()
+        epoch = self._navigation_epoch
         status = self.result_fail_status()
         if status is not None:
             self._clear_pending()
@@ -227,7 +284,7 @@ class BagelStoreSafe(BagelOperation):
         if deadline is not None:
             return deadline
         if not self._search_ready():
-            self._panel_guard.reset()
+            self._panel_guard.reset(self.last_screenshot_time)
             interrupted = (
                 not self._has_search_title()
                 and not self.round_by_find_area(
@@ -248,13 +305,17 @@ class BagelStoreSafe(BagelOperation):
             self._interrupt_rounds = 0
             if self._observe_panel():
                 centers = self._panel_guard.result_centers
-                assert centers is not None
-                self._result_centers = centers
-                self._panel_wait_since = None
-                return None
+                if centers is not None and epoch == self._navigation_epoch:
+                    self._result_centers = centers
+                    self._panel_epoch = epoch
+                    self._panel_wait_since = None
+                    return None
         if self._result_layout_changed:
             self._clear_pending()
             return self.round_recoverable_fail('结果格位置变化，无法沿用本次搜查登记')
+        return self._wait_for_panel()
+
+    def _wait_for_panel(self) -> OperationRoundResult:
         now = self.operation_usage_time
         if self._panel_wait_since is None:
             self._panel_wait_since = now
@@ -270,8 +331,11 @@ class BagelStoreSafe(BagelOperation):
         大容器（电子保险箱这类）两排，按钮被挤到 y≈501。排数认不出来时不
         猜测，先继续等下一帧。
         """
+        if not self._panel_guard.is_new(self.last_screenshot_time):
+            return False
         rows = self._result_rows()
         if rows is None:
+            self._panel_guard.reset(self.last_screenshot_time)
             return False
         stable = self._panel_guard.observe(self.last_screenshot, self.last_screenshot_time, rows)
         centers = self._panel_guard.result_centers
@@ -294,11 +358,11 @@ class BagelStoreSafe(BagelOperation):
 
     def _result_rows(self) -> int | None:
         """结果格排数：单行按钮在上、双行按钮在下，两者位置不重叠。"""
-        if self._has('全部拾取_单行'):
-            return 1
-        if self._has('全部拾取_双行'):
-            return 2
-        return None
+        single = self._has('全部拾取_单行')
+        double = self._has('全部拾取_双行')
+        if single == double:
+            return None
+        return 1 if single else 2
 
     def _check_collection_deadline(self) -> OperationRoundResult | None:
         """等待、拖前和拖后都检查期限，确认进展不延长总用时。
@@ -327,6 +391,9 @@ class BagelStoreSafe(BagelOperation):
     def _finish_collection(self, status: str) -> OperationRoundResult:
         """全部格子定论且下一张新截图复核一致，才正常完成收集。"""
         progress = self._search_progress
+        if (not fresh_search_frame(self.last_screenshot_time, self._finish_frame_time)
+                or progress.frame_time != self.last_screenshot_time):
+            return self.round_wait('等待收尾前的新截图复核', wait=0.1)
         if not progress.registered or progress.pending or self._pending_source_index is not None:
             self._finish_snapshot = None
             self._finish_frame_time = None
@@ -336,12 +403,11 @@ class BagelStoreSafe(BagelOperation):
             self._finish_snapshot = snapshot
             self._finish_frame_time = self.last_screenshot_time
             return self.round_wait('等待收尾前的新截图复核', wait=0.1)
-        if self.last_screenshot_time <= self._finish_frame_time:
-            return self.round_wait('等待收尾前的新截图复核', wait=0.1)
         self._record_safe_items()
         deadline = self._check_collection_deadline()
         if deadline is not None:
             return deadline
+        self._publish_container_summary()
         for index in progress.confirmed:
             if index not in progress.handled:
                 progress.mark_handled(index, '按优先级保留', self.operation_usage_time)
@@ -359,9 +425,7 @@ class BagelStoreSafe(BagelOperation):
     def _search_ready(self) -> bool:
         """搜查面板与安全箱同时可见才允许拖拽；箱子与电子保险箱标题均可。"""
         title_ok = self._has('搜查容器标题') or self._has('电子保险箱标题')
-        return title_ok and self.round_by_find_area(
-            self.last_screenshot, '贝果-局内', '搜查安全箱',
-        ).is_success and (self._has('全部拾取_单行') or self._has('全部拾取_双行'))
+        return title_ok and self._has('搜查安全箱') and self._result_rows() is not None
 
     def _log_recognized_items(self, area: str, marks: list[BagelSlotMark]) -> None:
         """首次识别或格号、种类、品质变化时记录，避免等待期间重复打印。"""
@@ -398,6 +462,159 @@ class BagelStoreSafe(BagelOperation):
             self._logged_progress = snapshot
         return ready
 
+    def _cached_result_value(self, mark: BagelSlotMark) -> int | None:
+        """取本容器已扫描的目标格价值；类型或品质变了即视为无效。"""
+        cached = self._value_cache.get(mark.index)
+        if cached is None or cached[:2] != (mark.item_type, mark.quality):
+            return None
+        return cached[2]
+
+    def _cached_result_name(self, mark: BagelSlotMark) -> str | None:
+        """取本容器聚焦时 OCR 到的物品名；类型或品质改变了即视为无效。"""
+        cached = self._name_cache.get(mark.index)
+        if cached is None or cached[:2] != (mark.item_type, mark.quality):
+            return None
+        return cached[2]
+
+    def _missing_target_priority(self, mark: BagelSlotMark) -> int:
+        """未拥有的红品目标返回 1，其余 0；名称未读到时按 0，不猜。"""
+        if not self.missing_targets:
+            return 0
+        name = self._cached_result_name(mark)
+        if name and normalize_item_name(name) in self.missing_targets:
+            return 1
+        return 0
+
+    def _ensure_result_values(self, results: list[BagelSlotMark]) -> None:
+        """在有空安全箱格时逐格聚焦读取候选总价值，供价值优先挑选使用。
+
+        只发送方向键/RS，不按 A。每格最多读两次；读不出记 None，调用方按原优先级
+        处理且退出前最低收益守卫不会把未知值当 0 放行。
+        """
+        if not pad_driven(self.ctx) or len(results) <= 1:
+            return
+        rows = self._result_rows()
+        centers = self._result_centers
+        if rows is None or not centers:
+            return
+        missing: list[BagelSlotMark] = []
+        for mark in results:
+            key = (mark.index, mark.item_type, mark.quality)
+            cached = self._value_cache.get(mark.index)
+            if cached is not None and cached[:2] == (mark.item_type, mark.quality):
+                if cached[2] is not None or self._value_attempts.get(key, 0) >= 2:
+                    continue
+            missing.append(mark)
+        if not missing:
+            return
+        expected = tuple(point.tuple() for point in centers)
+        last_stamp = self.last_screenshot_time
+        marks_by_index = {mark.index: mark for mark in missing}
+
+        def capture():
+            nonlocal last_stamp
+            stamp, frame = self.ctx.controller.screenshot()
+            if (frame is None or type(stamp) not in (int, float)
+                    or stamp <= last_stamp or frame.shape != (1080, 1920, 3)):
+                return None
+            located = locate_result_centers(frame, rows)
+            if located is None or tuple(point.tuple() for point in located) != expected:
+                return None
+            last_stamp = stamp
+            return frame
+
+        def press(button: str) -> bool:
+            if not self._input_active() or not pad_driven(self.ctx):
+                return False
+            return gamepad.press(self.ctx, button)
+
+        def value_reader(frame: MatLike, index: int) -> int | None:
+            mark = marks_by_index.get(index)
+            name = read_item_name(self.ctx, frame)
+            if mark is not None and name:
+                self._name_cache[index] = (mark.item_type, mark.quality, name)
+            worth = read_item_worth(self.ctx, frame, centers[index])
+            if worth is not None or name:
+                item = f'{mark.quality}{mark.item_type} ' if mark is not None else ''
+                name_note = f'「{name}」' if name else ''
+                count = (
+                    f'（单价 {format_value(worth.unit_value)}×{worth.count}）'
+                    if worth is not None and worth.count and worth.count > 1 else ''
+                )
+                total_note = f'总值 {format_value(worth.total)}' if worth is not None else '价值未读出'
+                target_note = '｜未拥有红品'
+                if not (name and normalize_item_name(name) in self.missing_targets):
+                    target_note = ''
+                publish_status(
+                    f'结果格 {index + 1} 估值：{item}{name_note}{total_note}{count}{target_note}',
+                    phase='价值比较', kind='bagel_value',
+                )
+            return worth.total if worth is not None else None
+
+        scanned = scan_grid_item_values(
+            self.ctx,
+            sorted(mark.index for mark in missing),
+            tuple(centers),
+            rows,
+            screenshot=capture,
+            press=press,
+            value_reader=value_reader,
+        )
+        notes: list[str] = []
+        for mark in missing:
+            key = (mark.index, mark.item_type, mark.quality)
+            self._value_attempts[key] = self._value_attempts.get(key, 0) + 1
+            value = scanned.get(mark.index)
+            self._value_cache[mark.index] = (mark.item_type, mark.quality, value)
+            notes.append(f'格 {mark.index + 1}={format_value(value)}' if value is not None
+                         else f'格 {mark.index + 1}=未读出')
+        if scanned:
+            log.info('贝果结果格估值：%s', '；'.join(notes))
+            summary_parts = []
+            for mark in sorted(missing, key=lambda item: item.index):
+                value = scanned.get(mark.index)
+                summary_parts.append(
+                    f'格{mark.index + 1} {mark.quality}{mark.item_type} '
+                    + (format_value(value) if value is not None else '未读出')
+                )
+            publish_status(
+                '结果格估值汇总：' + '｜'.join(summary_parts)
+                + f'｜安全箱 {self._safe_progress_text()}',
+                phase='价值比较', kind='bagel_value_summary',
+            )
+        else:
+            log.warning('贝果结果格估值失败，保留原优先级：%s', '；'.join(notes))
+            publish_status(
+                f'结果格估值失败，保留原优先级｜安全箱 {self._safe_progress_text()}',
+                phase='价值比较', kind='bagel_value_summary',
+            )
+
+    def _pending_observed_value(self) -> int | None:
+        """入箱确认帧上的价值：详情合计与产出价值减少量冲突时以产出价值差为准。
+
+        容器产出价值在单件搬运前后只应减少该件的价值，是同一容器面板的总账；
+        详情标题下的金币行是单行 OCR，实机出现过 3420 被读成 342000（百倍）而
+        产出价值仅减少 3420。两者都有且不一致时采用产出价值差并记录告警。
+        """
+        observed = self._pending_item_value
+        delta_value: int | None = None
+        before = self._pending_container_before
+        if before is not None and self.last_screenshot is not None:
+            after = read_container_value(self.ctx, self.last_screenshot)
+            if after is not None and after <= before:
+                delta = before - after
+                if delta > 0:
+                    delta_value = delta
+        if observed is not None and delta_value is not None and observed != delta_value:
+            log.warning(
+                '贝果入箱估值差异：详情合计 %s，产出价值减少 %s；采用产出价值差',
+                format_value(observed), format_value(delta_value),
+            )
+            return delta_value
+        if observed is not None:
+            return observed
+        return delta_value
+
     @node_from(from_name='核对入箱变化', status=_STATUS_SKIP_SLOT)
     @node_from(from_name='核对入箱变化', status=_STATUS_RESELECT)
     @node_from(from_name='核对入箱变化', status='继续装入')
@@ -420,6 +637,22 @@ class BagelStoreSafe(BagelOperation):
         results = self._ready_results([
             mark for mark in results if mark.index not in self._unstorable
         ])
+        results = self._filter_results_for_mode(results)
+        # 有空安全箱格时先等全部结果格揭示并确认，才能在同一容器的全部候选间
+        # 按实际价值比较；提前行动会先占用格子，后续高价物品只能留在容器。
+        safe_now = inspect_safe_slots(screen)
+        if (pad_driven(self.ctx) and safe_now is not None and safe_now.empty
+                and self._search_progress.pending):
+            deadline = self._check_collection_deadline()
+            if deadline is not None:
+                return deadline
+            publish_status(
+                f'{self._container_label()}等待全部结果格揭示后比较价值 · '
+                f'已确认 {len(self._search_progress.confirmed)} 格 · '
+                f'待确认 {len(self._search_progress.pending)} 格｜安全箱 {self._safe_progress_text()}',
+                phase='价值比较', kind='bagel_wait',
+            )
+            return self.round_wait('等待全部结果格揭示并确认后比较价值', wait=self.PANEL_POLL_SECONDS)
         if not results:
             if inspect_safe_slots(screen) is None:
                 return self._wait_for_safe_slots()
@@ -431,6 +664,8 @@ class BagelStoreSafe(BagelOperation):
             return self._wait_for_safe_slots()
         safes = inspect_occupied(screen, SAFE_SLOT_CENTERS, safe.occupied)
         self._log_recognized_items('安全箱', safes)
+        if pad_driven(self.ctx) and safe.empty:
+            self._ensure_result_values(results)
         choice = choose_store_action(
             results,
             safes,
@@ -438,11 +673,13 @@ class BagelStoreSafe(BagelOperation):
             self.blueprint_priority,
             stack_target=lambda mark: find_stack_target(screen, mark, safes, self._stack_blocked),
             quantity=lambda mark: read_quantity(self.ctx, screen, mark.center),
+            value_of=self._cached_result_value if pad_driven(self.ctx) else None,
+            preferred_of=self._missing_target_priority if self.missing_targets else None,
         )
         if choice is None:
             self._safe_unknown_rounds = 0
             return self._finish_collection(self.STATUS_DONE)
-        if choice.kind == ACTION_SWAP and getattr(self.ctx.controller, 'background_mode', False) is True:
+        if choice.kind == ACTION_SWAP and pad_driven(self.ctx):
             # 手柄模式对换不可用，跳过不计失败。2026-11-29 probe 实锤：安全箱满时
             # 「放入安全箱」按 A 是空操作（焦点两次核实后按下，两格外观无任何变化，
             # 也无对换选格界面/弹窗——按完焦点直接回网格），手柄面板没有任何指定
@@ -474,11 +711,40 @@ class BagelStoreSafe(BagelOperation):
         eligible = current_safe.empty if choice.kind == ACTION_FILL else current_safe.occupied
         if choice.dest_index not in eligible:
             return self.round_wait('目标格状态变化，重新挑选', wait=0.2)
+        if identify_quality(self.last_screenshot, source) != choice.mark.quality:
+            return self.round_wait('源格品质变化，重新挑选', wait=0.2)
+        if choice.kind != ACTION_FILL:
+            # 占用状态相同也可能已经换物。重新识别两端，复核叠放图标或对换收益。
+            current = self.last_screenshot
+            targets = inspect_occupied(current, SAFE_SLOT_CENTERS, [choice.dest_index])
+            verified = choose_store_action(
+                [choice.mark], targets, (), self.blueprint_priority,
+                stack_target=lambda mark: find_stack_target(current, mark, targets, self._stack_blocked),
+                quantity=lambda mark: read_quantity(self.ctx, current, mark.center),
+            )
+            if verified is None or verified.kind != choice.kind or verified.dest_index != choice.dest_index:
+                return self.round_wait('入箱条件变化，重新挑选', wait=0.2)
+            choice = verified
+            safes = targets
         deadline = self._check_collection_deadline()
         if deadline is not None:
             return deadline
         if choice.kind == ACTION_SWAP:
             self._swap_seen.add(choice.source_index)
+        self._pending_item_value = self._cached_result_value(choice.mark)
+        self._pending_item_name = self._cached_result_name(choice.mark)
+        self._pending_mark = choice.mark
+        chosen = self._pending_item_value
+        target_label = '未拥有红品' if self._missing_target_priority(choice.mark) else '普通入箱'
+        name_label = f'「{self._pending_item_name}」' if self._pending_item_name else ''
+        publish_status(
+            f'入箱选择（{target_label}）：{choice.mark.quality}{choice.mark.item_type}{name_label} '
+            f'{format_value(chosen) if chosen is not None else "价值未核实"} → '
+            f'安全箱 {choice.dest_index + 1} 格（{_DEST_LABEL[choice.kind]}）'
+            f'｜安全箱 {self._safe_progress_text()}',
+            phase='入箱', kind='bagel_choice',
+        )
+        self._pending_container_before = read_container_value(self.ctx, self.last_screenshot)
         self._pending_before = self.last_screenshot.copy()
         self._pending_source = source
         self._pending_source_index = choice.source_index
@@ -490,15 +756,30 @@ class BagelStoreSafe(BagelOperation):
         destination_item = (
             f'{previous_item.quality} {previous_item.item_type}' if previous_item is not None else '空格'
         )
+        value_note = (
+            f'，估值={format_value(self._pending_item_value)}'
+            if self._pending_item_value is not None else ''
+        )
         log.info(
-            '贝果入箱：%s %s 结果格 %s %s -> %s格 %s %s；选择时目标=%s，蓝图优先=%s%s',
+            '贝果入箱：%s %s 结果格 %s %s -> %s格 %s %s；选择时目标=%s，蓝图优先=%s%s%s',
             choice.mark.quality, choice.mark.item_type, choice.source_index + 1, source.tuple(),
             _DEST_LABEL[choice.kind], choice.dest_index + 1, destination.tuple(),
-            destination_item, self.blueprint_priority, choice.quantity_note(),
+            destination_item, self.blueprint_priority, choice.quantity_note(), value_note,
         )
         if self.ledger is not None:
-            self.ledger.start_transfer(choice.dest_index, (choice.mark.item_type, choice.mark.quality))
-        self._drag_item(source, destination, kind=choice.kind)
+            self.ledger.start_transfer(
+                choice.dest_index, (choice.mark.item_type, choice.mark.quality), action=choice.kind,
+                name=self._pending_item_name,
+            )
+            self._ledger_pending = True
+        if not self._drag_item(source, destination, kind=choice.kind):
+            if not self._input_active():
+                self._clear_pending()
+                self._swap_seen.discard(choice.source_index)
+                self._search_progress.invalidate(choice.source_index)
+                return self.round_wait('等待恢复后重新核对物品', wait=self.PANEL_POLL_SECONDS)
+            failure = self._skip_source(choice.source_index, '未确认放入安全箱')
+            return failure or self.round_wait('未发送转存，改选其它物品', wait=0.2)
         return self.round_success('已拖拽一件', wait=self.AFTER_DRAG_WAIT)
 
     def _recheck_source(self, source_index: int, expected_type: str) -> OperationRoundResult | None:
@@ -511,11 +792,13 @@ class BagelStoreSafe(BagelOperation):
         before_center = self._result_centers[source_index]
         time.sleep(self.ITEM_READY_DELAY)
         self.screenshot()
-        if self.last_screenshot_time <= before_time:
+        if not fresh_search_frame(before_time) or not fresh_search_frame(self.last_screenshot_time, before_time):
             return self.round_wait('等待拖拽前的新截图', wait=self.ITEM_READY_DELAY)
         panel_result = self._check_search_panel()
         if panel_result is not None:
             return panel_result
+        if source_index >= len(self._result_centers):
+            return self.round_wait('结果格数量变化，重新挑选', wait=0.2)
         source = self._result_centers[source_index]
         if source.tuple() != before_center.tuple():
             return self.round_wait('结果格位置变化，重新挑选', wait=0.2)
@@ -523,9 +806,6 @@ class BagelStoreSafe(BagelOperation):
             self._search_progress.invalidate(source_index)
             return self.round_wait('源格亮度未达标，等待重新确认', wait=0.2)
         item_type = identify_type(self.last_screenshot, source)
-        if item_type == ITEM_TYPE_OTHER:
-            self._search_progress.invalidate(source_index)
-            return self.round_wait('等待结果格有效角标', wait=self.PANEL_POLL_SECONDS)
         if item_type != ITEM_TYPE_CURRENCY:
             if item_type != expected_type:
                 self._search_progress.invalidate(source_index)
@@ -579,6 +859,8 @@ class BagelStoreSafe(BagelOperation):
         待核对数据已经清掉，留在本节点只会报「缺少入箱前后对照数据」，所以必须
         带回挑选节点的状态；节点边用同一个常量声明，见 `_STATUS_SKIP_SLOT`。
         """
+        if not self._input_active():
+            return self.round_wait('等待恢复后重新核对搬运结果', wait=self.PANEL_POLL_SECONDS)
         give_up = self._skip_source(source_index, reason)
         if give_up is not None:
             return give_up
@@ -595,13 +877,18 @@ class BagelStoreSafe(BagelOperation):
 
     def _clear_pending(self) -> None:
         """丢掉这一次拖拽的前后对照；未确认入箱的账本登记一并撤销。"""
-        if self.ledger is not None:
+        if self._ledger_pending and self.ledger is not None:
             self.ledger.cancel_transfer()
+            self._ledger_pending = False
         self._pending_before = None
         self._pending_source = None
         self._pending_source_index = None
         self._pending_destination = None
         self._pending_kind = None
+        self._pending_item_value = None
+        self._pending_item_name = None
+        self._pending_mark = None
+        self._pending_container_before = None
 
     @node_from(from_name='逐件装入安全箱', status='已拖拽一件')
     @operation_node(name='核对入箱变化')
@@ -618,12 +905,11 @@ class BagelStoreSafe(BagelOperation):
         if (before is None or source is None or source_index is None
                 or destination is None or kind is None):
             return self._give_up('缺少入箱前后对照数据')
-        if self._result_centers[source_index].tuple() != source.tuple():
+        if source_index >= len(self._result_centers) or self._result_centers[source_index].tuple() != source.tuple():
             return self._give_up('拖拽后结果格位置变化，无法核对原次搬运')
         safe = inspect_safe_slots(self.last_screenshot)
         if safe is None:
             return self._wait_for_safe_slots()
-        self._safe_unknown_rounds = 0
         safe_before = inspect_safe_slots(before)
         destination_index = next(
             (index for index, center in enumerate(SAFE_SLOT_CENTERS)
@@ -637,6 +923,21 @@ class BagelStoreSafe(BagelOperation):
             return self.round_fail('拖拽前目标格状态不符，停止并保留现场')
         if kind == ACTION_SWAP and destination_index not in safe.occupied:
             return self.round_fail('对换后安全箱目标格不再占用，停止并保留现场')
+        if pad_driven(self.ctx):
+            # 手柄只指定源格，游戏可能自动选中其它空格，也可能将叠放改为填空。
+            filled = set(safe_before.empty).intersection(safe.occupied)
+            if len(filled) > 1 or not set(safe_before.occupied).issubset(safe.occupied):
+                return self._wait_for_safe_slots()
+            if filled:
+                actual = filled.pop()
+                self._pending_kind = ACTION_FILL
+                self._confirm_ledger_transfer(actual)
+                self._clear_pending()
+                self._consecutive_failures = 0
+                self.moved += 1
+                self.acted = True
+                return self.round_success('继续装入', wait=0.2)
+        self._safe_unknown_rounds = 0
         if kind == ACTION_STACK:
             return self._confirm_stack(before, source, source_index, destination, destination_index)
         if destination_index in safe.occupied and self._drag_visually_ok(kind, before, source, destination):
@@ -663,8 +964,11 @@ class BagelStoreSafe(BagelOperation):
             # 重试期间目标格保持不变，避免把物品拖到计划外位置。
             if self._drag_repeated < self.DRAG_REPEAT_LIMIT:
                 self._drag_repeated += 1
+                if pad_driven(self.ctx):
+                    return self.round_wait('等待手柄入箱结果', wait=0.4)
                 self._pending_before = after.copy()
-                self._drag_item(source, destination, kind=kind)
+                if not self._drag_item(source, destination, kind=kind):
+                    return self._skip_and_reselect(source_index, '入箱重拖未发送')
                 return self.round_wait(
                     f'入箱画面无变化，第 {self._drag_repeated} 次重拖', wait=0.7,
                 )
@@ -697,14 +1001,12 @@ class BagelStoreSafe(BagelOperation):
                 return self.round_wait('离开了搜索格，再看一帧', wait=0.4)
             self._clear_pending()
             return self._give_up('离开了搜索格但没进安全箱')
-        if kind == ACTION_SWAP and source_now and self._drag_repeated < 1:
-            self._drag_repeated += 1
-            self._pending_before = after.copy()
-            self._drag_item(source, destination, kind=kind)
-            return self.round_wait('对换画面未确认，再拖一次', wait=0.7)
         if kind == ACTION_SWAP:
-            # 对换也确认不了：这一格换不进安全箱。跳过它去看别的候选，不停机。
-            return self._skip_and_reselect(source_index, '对换重拖后两格外观仍未变化')
+            # 对换可逆，落地动画延迟时再拖会把原物换回。保留原始基线等待确认。
+            if self._drag_repeated < self.DRAG_REPEAT_LIMIT:
+                self._drag_repeated += 1
+                return self.round_wait('等待对换画面稳定', wait=0.4)
+            return self._skip_and_reselect(source_index, '未确认对换结果')
         self._clear_pending()
         return self._give_up('入箱画面无变化，源格和目标格都没动')
 
@@ -735,7 +1037,14 @@ class BagelStoreSafe(BagelOperation):
         if not stack_icon_unchanged(before, after, destination):
             self._stack_blocked.add((source_index, destination_index))
             self._clear_pending()
-            self._drag_item(destination, source, force_drag=True)
+            if pad_driven(self.ctx):
+                log.error(
+                    '贝果入箱：手柄叠放后安全箱第 %s 格图标变化，无法核验安全复原，停止继续搬运',
+                    destination_index + 1,
+                )
+                return self.round_fail('手柄叠放后物品位置异常，已停止并保留现场')
+            if not self._drag_item(destination, source, force_drag=True):
+                return self.round_fail('叠放复原未发送')
             log.warning(
                 '贝果入箱：叠放后安全箱第 %s 格图标变了，不是同一种物品，已把该格拖回结果格 %s',
                 destination_index + 1, source_index + 1,
@@ -756,8 +1065,11 @@ class BagelStoreSafe(BagelOperation):
             return self.round_success('继续装入', wait=0.2)
         if self._drag_repeated < self.DRAG_REPEAT_LIMIT:
             self._drag_repeated += 1
+            if pad_driven(self.ctx):
+                return self.round_wait('等待手柄叠放结果', wait=0.4)
             self._pending_before = after.copy()
-            self._drag_item(source, destination, kind=ACTION_STACK)
+            if not self._drag_item(source, destination, kind=ACTION_STACK):
+                return self._skip_and_reselect(source_index, '叠放重拖未发送')
             return self.round_wait(f'叠放画面无变化，第 {self._drag_repeated} 次重拖', wait=0.7)
         log.info(
             '贝果入箱：结果格 %s 叠到安全箱第 %s 格 %s 次都没变化（可能已叠满），改走空格',
@@ -767,7 +1079,7 @@ class BagelStoreSafe(BagelOperation):
         self._clear_pending()
         return self.round_success(_STATUS_RESELECT, wait=0.2)
 
-    def _confirm_ledger_transfer(self) -> None:
+    def _confirm_ledger_transfer(self, actual: int | None = None) -> None:
         """入箱已确认，账本里该格换成拖入的物品。"""
         source_index = self._pending_source_index
         if source_index is not None:
@@ -778,8 +1090,18 @@ class BagelStoreSafe(BagelOperation):
             self._search_progress.mark_handled(
                 source_index, reason, self.operation_usage_time, transferred=True,
             )
-        if self.ledger is not None:
-            self.ledger.confirm_transfer()
+        value = self._pending_observed_value()
+        if self._ledger_pending and self.ledger is not None:
+            self.ledger.confirm_transfer(actual, value=value, name=self._pending_item_name)
+            self._ledger_pending = False
+        if source_index is not None:
+            self._value_cache.pop(source_index, None)
+        if self.ledger is not None and (self.min_profit > 0 or self.collect_quality is not None):
+            amount = format_value(value) if value is not None else '价值未核实'
+            publish_status(
+                f'入箱确认：+{amount}｜安全箱 {self._safe_progress_text()}',
+                phase='入箱', kind='bagel_confirm',
+            )
 
     def after_operation_done(self, result: OperationResult) -> None:
         """超时和人工结束也撤销未确认的账本登记，已入箱记录保持不变。"""
@@ -789,26 +1111,81 @@ class BagelStoreSafe(BagelOperation):
         super().after_operation_done(result)
 
     def _record_safe_items(self) -> None:
-        """装箱结束时按画面覆盖账本里的安全箱物品；只用于统计日志。"""
+        """装箱结束时按画面覆盖账本里的安全箱物品并保留已核实价值。"""
         record_safe_items(self.ctx, self.last_screenshot, self.ledger)
+
+    def _safe_progress_text(self) -> str:
+        return safe_progress(
+            self.ledger, self.min_profit,
+            earned=self.earned_profit, target_total=self.target_profit,
+        )
+
+    def _container_label(self) -> str:
+        if self._has('电子保险箱标题'):
+            return '电子保险箱：'
+        if self._has('搜查容器标题'):
+            return '容器：'
+        return ''
+
+    def _filter_results_for_mode(self, results: list[BagelSlotMark]) -> list[BagelSlotMark]:
+        """红品收集模式下只保留 Z 品质候选，其他结果格明确跳过并留给全部拾取。"""
+        if self.collect_quality is None:
+            return results
+        kept: list[BagelSlotMark] = []
+        for mark in results:
+            if mark.quality == self.collect_quality:
+                kept.append(mark)
+                continue
+            self._filtered_count += 1
+            self._search_progress.mark_handled(
+                mark.index, f'收集模式跳过{mark.quality}品质', self.operation_usage_time,
+            )
+            log.info(
+                '贝果收集过滤：结果格 %s 为 %s %s，不是 %s 品质，跳过',
+                mark.index + 1, mark.quality, mark.item_type, self.collect_quality,
+            )
+            publish_status(
+                f'收集过滤：跳过结果格 {mark.index + 1} {mark.quality}{mark.item_type}'
+                f'（仅收 {self.collect_quality} 红色品质）｜安全箱 {self._safe_progress_text()}',
+                phase='红品收集', kind='bagel_red',
+            )
+        return kept
+
+    def _publish_container_summary(self) -> None:
+        if self.min_profit <= 0 and self.collect_quality is None and not self.moved:
+            return
+        mode = '红品收集' if self.collect_quality is not None else '入箱'
+        extra = f'，过滤非红品 {self._filtered_count} 格' if self.collect_quality is not None else ''
+        publish_status(
+            f'{mode}完成：入箱 {self.moved} 件{extra}｜安全箱 {self._safe_progress_text()}',
+            phase='入箱', kind='bagel_container',
+        )
+
+    def _input_active(self) -> bool:
+        return (self._panel_epoch == self._navigation_epoch and self.ctx.run_context.is_context_running
+                and (self._input_mode is None or self._input_mode == pad_driven(self.ctx)))
 
     def _drag_item(
         self, source: Point, destination: Point, *,
         kind: str | None = None, force_drag: bool = False,
-    ) -> None:
-        """后台填空走手柄焦点导航（RS+十字键+A），其余沿用拖拽。
+    ) -> bool:
+        """后台填空或叠放走手柄焦点导航（RS+十字键+A），禁止回退到鼠标拖拽。
 
-        核对环节只看画面，不分辨搬运方式。
+        焦点核验失败时不以鼠标拖拽猜测目标；核对环节只看画面，不分辨搬运方式。
         """
-        self._panel_guard.reset()
+        if not self._input_active():
+            return False
+        self._panel_guard.reset(self.last_screenshot_time)
         # 每次发出搬运都重新给一次「等面板稳住」的预算：开局等面板铺开、
         # 搬后等物品落地是两段独立动画，不能把前者的时长算进后者的上限。
         self._panel_wait_since = None
-        if (
-            self.ctx.controller.background_mode
-            and not force_drag
-            and (kind is None or kind == ACTION_FILL)
-        ):
+        if pad_driven(self.ctx):
+            if force_drag:
+                log.error('贝果手柄入箱：拒绝未经焦点验证的反向拖拽')
+                return False
+            if kind not in (None, ACTION_FILL, ACTION_STACK):
+                log.error('贝果手柄入箱：不支持的安全箱操作 %s，拒绝鼠标回退', kind)
+                return False
             # 2026-11-27 手动 probe 实锤：手柄 UI 焦点驱动，鼠标坐标点击不生效；
             # 「放入安全箱」永远没有键帽，唯一路径是 RS 切焦点到按钮区、十字键
             # 按当场 OCR 出的方位导航、焦点核实后按 A。焦点核不上就中止——
@@ -816,19 +1193,12 @@ class BagelStoreSafe(BagelOperation):
             # 对换不走这条路：安全箱满时同一枚按钮按 A 是空操作
             # （2026-11-29 probe 实锤，见 store_next 的对换跳过注释），
             # 对换候选在挑选节点就被诚实跳过，到不了这里。
-            if self._pad_store_to_safe(source):
-                return
-        timing = (
-            self.BACKGROUND_DRAG_TIMING
-            if self.ctx.controller.background_mode
-            else self.FOREGROUND_DRAG_TIMING
-        )
-        self.ctx.controller.drag_to(
-            end=destination, start=source, timing=timing,
-        )
+            return self._pad_store_to_safe(source)
+        sent = self.ctx.controller.drag_to(end=destination, start=source, timing=self.FOREGROUND_DRAG_TIMING)
+        return sent is not False
 
     def _pad_store_to_safe(self, source: Point) -> bool:
-        """手柄焦点路径把源格物品直放安全箱；中止返回 False（调用方回退拖拽由画面核对兜底）。
+        """手柄焦点路径把源格物品直放安全箱；焦点核验失败时不发送鼠标拖拽。
 
         Args:
             source: 结果格心。
@@ -841,20 +1211,56 @@ class BagelStoreSafe(BagelOperation):
             log.info('贝果手柄入箱：结果区排数或格心未定，本次不操作')
             return False
 
-        def screenshot() -> MatLike:
-            _stamp, screen = self.ctx.controller.screenshot()
-            return screen if screen is not None else self.last_screenshot
+        self._panel_guard.reset(self.last_screenshot_time)
+        expected_centers = tuple(point.tuple() for point in self._result_centers)
+        before = self._pending_before
+        if before is not None:
+            expected_type = identify_type(before, source)
+            expected_quality = identify_quality(before, source)
+
+        def capture() -> MatLike | None:
+            stamp, screen = self.ctx.controller.screenshot()
+            if not self._panel_guard.is_new(stamp):
+                return None
+            # 按 A 后核对落格时，不能再使用导航期间读过的画面。
+            self._panel_guard.reset(stamp)
+            centers = locate_result_centers(screen, rows)
+            if centers is None or tuple(point.tuple() for point in centers) != expected_centers:
+                return None
+            if slot_state(screen, source) != SLOT_ITEM:
+                return None
+            if before is not None and (identify_type(screen, source) != expected_type
+                                       or identify_quality(screen, source) != expected_quality):
+                return None
+            return screen
 
         def press(button: str) -> bool:
+            if not self._input_active() or not pad_driven(self.ctx):
+                return False
             return gamepad.press(self.ctx, button)
+
+        def on_before_confirm(frame: MatLike) -> None:
+            worth = read_item_worth(self.ctx, frame, source)
+            if worth is not None:
+                self._pending_item_value = worth.total
+            name = read_item_name(self.ctx, frame)
+            if name:
+                self._pending_item_name = name
+                if self._pending_source_index is not None:
+                    match = next((m for m in (self._pending_mark,)), None)
+                    if match is not None:
+                        self._name_cache[self._pending_source_index] = (
+                            match.item_type, match.quality, name,
+                        )
 
         sent, _focus = pad_store_to_safe(
             self.ctx,
             source,
             tuple(self._result_centers),
             rows,
-            screenshot=screenshot,
+            screenshot=capture,
             press=press,
+            on_before_confirm=on_before_confirm,
         )
         return sent
 
@@ -897,6 +1303,6 @@ def record_safe_items(ctx: ZContext, screen: MatLike, ledger: BagelSafeLedger | 
         for mark in inspect_occupied(screen, SAFE_SLOT_CENTERS, safe.occupied):
             quantity = read_quantity(ctx, screen, mark.center) if mark.quality == QUALITY_RED else None
             items[mark.index] = (mark.item_type, mark.quality, quantity)
-        ledger.slot_items = items
+        ledger.record_visible_items(items)
     except Exception:
         log.error('记录安全箱物品失败，本次不计入统计', exc_info=True)

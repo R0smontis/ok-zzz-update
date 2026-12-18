@@ -36,6 +36,7 @@ from .defs import (
     MODE_EXTRACT,
     MODE_KEYCARD,
     MODE_RECORD,
+    MODE_RED,
     MODE_RUN,
     MODES,
 )
@@ -81,26 +82,30 @@ class BagelConfig(ApplicationConfig):
         return self.mode == MODE_RECORD
 
     @property
+    def is_red_collection(self) -> bool:
+        """零携带跑刀，仅把红色（Z）品质物品放入安全箱。"""
+        return self.mode == MODE_RED
+
+    @property
     def is_extract(self) -> bool:
-        """当前是否为撤离模式（预设组合入场、撤离点撤离）。"""
+        """当前是否为撤离模式（可零携带，走锚点撤离）。"""
         return self.mode == MODE_EXTRACT
 
     @property
     def is_combat(self) -> bool:
-        """当前是否为战斗模式（预设组合入场、遇敌自动战斗、撤离点撤离）。"""
+        """战斗模式：预设或常规助战物资入场，遇敌自动战斗，撤离点撤离。"""
         return self.mode == MODE_COMBAT
 
     @property
     def uses_loadout(self) -> bool:
-        """当前模式是否穿预设组合入场并在撤离点撤离：撤离与战斗共用这条链路。"""
+        """使用撤离/战斗的备战与锚点流程；是否实际换装还取决于预设名称。"""
         return self.mode in LOADOUT_MODES
 
     @property
     def loadout_preset(self) -> str:
-        """撤离/战斗模式：预设组合的显示名。用户必须把要用的预设改成唯一名字，
-        程序按 LCS 相似度唯一命中才选中；未配置为空串，启动校验会拒绝。"""
+        """预设组合显示名。留空时撤离须零携带，常规战斗只接受游戏助战物资。"""
         value = self.get('loadout_preset', '')
-        return value if type(value) is str else ''
+        return value.strip() if type(value) is str else ''
 
     @loadout_preset.setter
     def loadout_preset(self, value: str) -> None:
@@ -108,6 +113,7 @@ class BagelConfig(ApplicationConfig):
         if type(value) is not str:
             raise ValueError('loadout_preset 必须是文本')
         self.update('loadout_preset', value.strip())
+
     @property
     def route_override(self) -> str:
         """可选的单条路线引用；留空使用各出生点的开启路线。"""
@@ -119,34 +125,34 @@ class BagelConfig(ApplicationConfig):
 
     @property
     def record_keys_text(self) -> str:
-        """录制按键绑定的 JSON 镜像；真实编辑经设置界面的绑定控件写 ``record_keys``。
-
-        任务界面的文本域只做展示与复原载体，录制读取的始终是 ``record_keys``。
-        """
-        from .route.recorder_bindings import RecorderBindings
+        """按账号从实际录制键位生成表单值，忽略过期的镜像。"""
         import json
-        value = self.get('record_keys_text', '')
-        if type(value) is not str or not value.strip():
-            return json.dumps(RecorderBindings.defaults().to_config(), ensure_ascii=False, sort_keys=True)
-        return value
+        return json.dumps(self.record_keys, ensure_ascii=False, sort_keys=True)
 
     @record_keys_text.setter
     def record_keys_text(self, value: str) -> None:
-        """保存绑定镜像文本；内容同时校验并写进 ``record_keys``。"""
-        from .route.recorder_bindings import RecorderBindings
+        self.record_keys = self.parse_record_keys(value)
+
+    @staticmethod
+    def parse_record_keys(value: str) -> dict[str, object]:
         import json
+        from .route.recorder_bindings import RecorderBindings
         if type(value) is not str:
-            raise ValueError('record_keys_text 必须是文本')
+            raise ValueError('录制按键绑定必须是文本')
         try:
             data = json.loads(value) if value.strip() else {}
         except ValueError:
             raise ValueError('录制按键绑定：JSON 格式错误') from None
-        bindings = RecorderBindings.from_config(data)
+        if not isinstance(data, dict) or not isinstance(data.get('keys', {}), dict):
+            raise ValueError('录制按键绑定必须是对象')
+        bindings = RecorderBindings.defaults()
+        bindings.kind_keys.update(data.get('keys', {}))
+        bindings.undo_key = data.get('undo', bindings.undo_key)
+        bindings.save_key = data.get('save', bindings.save_key)
         problem = bindings.validate()
-        if problem is not None:
+        if problem:
             raise ValueError(f'录制按键绑定：{problem}')
-        self.update('record_keys', bindings.to_config(), save=False)
-        self.update('record_keys_text', json.dumps(bindings.to_config(), ensure_ascii=False, sort_keys=True))
+        return RecorderBindings.from_config(data).to_config()
 
     @property
     def record_overlay_show(self) -> bool:
@@ -301,6 +307,32 @@ class BagelConfig(ApplicationConfig):
         if type(value) is not int or not 1 <= value <= 10:
             raise ValueError('max_consecutive_failures 必须是 1 至 10 的整数')
         self.update('max_consecutive_failures', value)
+
+    @property
+    def min_profit(self) -> int:
+        """安全箱带出物资价值达到该数才正常退出或撤离；0 表示不设下限。"""
+        value = self.get('min_profit', 0)
+        return value if type(value) is int and 0 <= value <= 99_999_999 else 0
+
+    @min_profit.setter
+    def min_profit(self, value: int) -> None:
+        """保存最低收益；只填写整数，0 关闭。"""
+        if type(value) is not int or not 0 <= value <= 99_999_999:
+            raise ValueError('min_profit 必须是 0 至 99999999 的整数')
+        self.update('min_profit', value)
+
+    @property
+    def target_profit(self) -> int:
+        """本次任务累计已核实带出收益达到该数才正常结束；0 表示不设目标。"""
+        value = self.get('target_profit', 0)
+        return value if type(value) is int and 0 <= value <= 99_999_999 else 0
+
+    @target_profit.setter
+    def target_profit(self, value: int) -> None:
+        """保存累计目标收益；只填写整数，0 关闭。"""
+        if type(value) is not int or not 0 <= value <= 99_999_999:
+            raise ValueError('target_profit 必须是 0 至 99999999 的整数')
+        self.update('target_profit', value)
 
     @property
     def blueprint_priority(self) -> bool:
@@ -534,12 +566,14 @@ class BagelConfig(ApplicationConfig):
             raise ValueError(f'{problem}；打开设置页会改回默认值，确认后再运行')
         if self.is_keycard and not self.keycard_room:
             raise ValueError('开房卡模式还没有选择房间')
+        if not (self.is_keycard or self.is_record) and not isinstance(self.route_override, str):
+            raise ValueError('指定路线无效，请重新选择')
         if self.uses_loadout:
             label = '战斗' if self.is_combat else '撤离'
-            if not self.loadout_preset:
-                raise ValueError(
-                    f'{label}模式还没有填写预设组合名称；请先在游戏里给预设改成唯一名字，再填进设置'
-                )
+            if not isinstance(self.get('loadout_preset', ''), str):
+                raise ValueError('预设组合名称必须是文本')
+            if self.is_combat and self.difficulty == DIFFICULTY_HARD and not self.loadout_preset:
+                raise ValueError('困难战斗必须填写预设组合名称；助战物资仅限常规战斗')
             if self.get('difficulty', self.difficulty) not in MODE_DIFFICULTIES[self.mode]:
                 raise ValueError(
                     f'{label}模式难度只能是 {"、".join(MODE_DIFFICULTIES[self.mode])}，不上高危'
@@ -565,18 +599,13 @@ class BagelConfig(ApplicationConfig):
             raise ValueError('max_consecutive_failures 必须是 1 至 10 的整数')
         if type(self.blueprint_priority) is not bool:
             raise ValueError('blueprint_priority 必须是布尔值')
-        if type(self.auto_clean_warehouse) is not bool:
-            raise ValueError('auto_clean_warehouse 必须是布尔值')
-        if self.clean_mode not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):
-            raise ValueError('clean_mode 只能是 default 或 custom')
-        steps = self.clean_steps
-        for step in steps:
-            if any(name not in CLEAN_TYPES for name in step.types):
-                raise ValueError('清理类型不在快速选择里')
-            if any(name not in CLEAN_QUALITIES for name in step.qualities):
-                raise ValueError('清理品质不在快速选择里')
-            if len(set(step.types)) != len(step.types) or len(set(step.qualities)) != len(step.qualities):
-                raise ValueError('清理筛选不能重复')
+        minimum = self.get('min_profit', 0)
+        if type(minimum) is not int or not 0 <= minimum <= 99_999_999:
+            raise ValueError('min_profit 必须是 0 至 99999999 的整数')
+        target = self.get('target_profit', 0)
+        if type(target) is not int or not 0 <= target <= 99_999_999:
+            raise ValueError('target_profit 必须是 0 至 99999999 的整数')
+        self.validate_clean_steps()
         stored_keys = self.get('record_keys', None)
         if stored_keys is not None:
             if type(stored_keys) is not dict:
@@ -593,6 +622,20 @@ class BagelConfig(ApplicationConfig):
                 item = overlay.get(key)
                 if item is not None and (type(item) is not int or item < 0):
                     raise ValueError(f'record_overlay.{key} 必须是非负整数')
+
+    def validate_clean_steps(self) -> None:
+        if type(self.auto_clean_warehouse) is not bool:
+            raise ValueError('auto_clean_warehouse 必须是布尔值')
+        if self.clean_mode not in (CLEAN_MODE_DEFAULT, CLEAN_MODE_CUSTOM):
+            raise ValueError('clean_mode 只能是 default 或 custom')
+        steps = self.clean_steps
+        for step in steps:
+            if any(name not in CLEAN_TYPES for name in step.types):
+                raise ValueError('清理类型不在快速选择里')
+            if any(name not in CLEAN_QUALITIES for name in step.qualities):
+                raise ValueError('清理品质不在快速选择里')
+            if len(set(step.types)) != len(step.types) or len(set(step.qualities)) != len(step.qualities):
+                raise ValueError('清理筛选不能重复')
         if (
             self.auto_clean_warehouse
             and self.clean_mode == CLEAN_MODE_CUSTOM
@@ -605,10 +648,11 @@ class BagelMode(Enum):
     """运行模式。"""
 
     RUN = ConfigItem('跑刀', MODE_RUN, '零携带、零投资入场')
+    RED = ConfigItem('红色品质收集', MODE_RED, '零携带跑刀，只把红色（Z）品质物品放入安全箱')
     KEYCARD = ConfigItem('开房卡', MODE_KEYCARD, '安全箱带 1 张门禁卡')
     RECORD = ConfigItem('录制路线', MODE_RECORD, '手动打点，打完保存成路线')
-    EXTRACT = ConfigItem('撤离', MODE_EXTRACT, '预设组合入场，撤离点撤离')
-    COMBAT = ConfigItem('战斗', MODE_COMBAT, '预设组合入场，遇敌自动战斗，撤离点撤离')
+    EXTRACT = ConfigItem('撤离', MODE_EXTRACT, '零携带或预设组合入场，撤离点撤离')
+    COMBAT = ConfigItem('战斗', MODE_COMBAT, '预设或常规助战物资入场，遇敌自动战斗，撤离点撤离')
 
 
 class BagelMap(Enum):
