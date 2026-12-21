@@ -28,6 +28,8 @@ class Globals:
         install_runtime_logging()
         from src.tasks.option_widgets import install_option_widgets
         install_option_widgets()
+        from src.tasks.desktop_ui import install_desktop_ui
+        install_desktop_ui()
         from src.runtime.gpu_ocr import install_gpu_ocr
         install_gpu_ocr()
         from src.runtime.startup import (
@@ -210,7 +212,8 @@ class Globals:
                 from zzz_od.application.app_registry import discover_factories
                 from zzz_od.context.zzz_context import ZContext
                 context = ZContext(
-                    get_ocr_lib=self._get_ocr_lib if og.executor is not None else None,
+                    # 无界面模式先创建任务和上下文，再发布 executor。首次识别时才取 OCR 实例。
+                    get_ocr_lib=self._get_ocr_lib,
                     frame_provider=self._frame_provider,
                     window_provider=self._window_provider,
                     game_config_sync=self._sync_game_hotkeys,
