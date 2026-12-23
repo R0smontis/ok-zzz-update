@@ -97,7 +97,10 @@ class MainWindow(FluentWindow):
         self.handler = handler
         self.ok_config = ok_config
         self.basic_global_config = global_config.get_config(basic_options)
-        self.main_window_config = Config('main_window', {'last_version': 'v0.0.0'})
+        self.main_window_config = Config('main_window', {
+            'last_version': 'v0.0.0',
+            'skip_standalone_notice': False,
+        })
         self.exit_event = exit_event
         from ok.ui.qt.start.StartTab import StartTab
         self.start_tab = StartTab(config, exit_event)
@@ -545,11 +548,19 @@ class MainWindow(FluentWindow):
 
     def show_startup_version_change_notice(self):
         version_change = get_startup_version_change()
-        if not version_change:
-            return
+        if version_change:
+            logger.info(f'show startup version change on about tab {version_change.title}')
+            self.switchTo(self.about_tab)
 
-        logger.info(f'show startup version change on about tab {version_change.title}')
-        self.switchTo(self.about_tab)
+        if not self.main_window_config['skip_standalone_notice']:
+            from ok.ui.qt.about.StandaloneUpdateDialog import StandaloneUpdateDialog
+            self.standalone_notice = StandaloneUpdateDialog(self.config['links']['default']['download'], self)
+            self.standalone_notice.finished.connect(self._save_standalone_preference)
+            self.standalone_notice.open()
+
+    def _save_standalone_preference(self):
+        if self.standalone_notice.skip.isChecked():
+            self.main_window_config['skip_standalone_notice'] = True
 
     def showEvent(self, event):
         first_show = event.type() == QEvent.Show and not self.shown

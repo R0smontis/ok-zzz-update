@@ -8,7 +8,7 @@ from src.runtime.stage_watchdog import option as stage_timeout_option
 from src.runtime.game_discovery import (OPTION_NAME as GAME_PATH_OPTION, PATH_KEY as GAME_PATH_KEY,
                                         validate_game_path)
 
-version = "v0.2.22-beta.4"
+version = "v0.2.22"
 
 gui_config = {
     'type': 'qt',
@@ -84,7 +84,7 @@ config = {
     'links': {
         'default': {
             'github': 'https://github.com/R0smontis/ok-zzz',
-            'download': 'https://github.com/R0smontis/ok-zzz/releases',
+            'download': 'https://github.com/R0smontis/ok-zzz/releases/tag/v0.2.22',
             'faq': 'https://github.com/R0smontis/ok-zzz/issues',
             'ok-script': 'https://github.com/ok-oldking/ok-script',
         }
